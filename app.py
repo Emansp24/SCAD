@@ -1,54 +1,44 @@
-"""CampusEats order-status spike: /status/{id} (polling) vs /stream/{id} (SSE)."""
-import asyncio, json, random, time
+"""LibSeat booking spike: v1 = confirm inside request, v2 = queue + worker thread."""
+import os, queue, threading, time
 from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
 
-STAGES = ["received", "cooking", "ready"]
+CONFIRM_SECONDS = 0.3                     # slow confirmation step (~300 ms)
+WORKERS = int(os.getenv("WORKERS", "1"))  # worker threads draining the queue
+
 app = FastAPI()
-orders = {i: {"stage": 0, "version": 0, "changed_at": time.time()} for i in range(50)}
-subscribers: dict[int, list[asyncio.Queue]] = {i: [] for i in range(50)}
+jobs: "queue.Queue[tuple[dict, float]]" = queue.Queue()
+stats = {"confirmed": 0, "max_delay_s": 0.0}
 
 
-def view(oid: int) -> dict:
-    o = orders[oid]
-    return {"order": oid, "status": STAGES[o["stage"]], "version": o["version"], "changed_at": o["changed_at"]}
+def confirm(booking: dict) -> None:
+    time.sleep(CONFIRM_SECONDS)           # stands in for seat lock + email/SMS
 
 
-async def simulator():                      # changes the status of a random order every 0.2 s
+def worker() -> None:
     while True:
-        await asyncio.sleep(0.2)
-        oid = random.randrange(50)
-        o = orders[oid]
-        o["stage"] = (o["stage"] + 1) % 3   # received -> cooking -> ready -> (new order) received
-        o["version"] += 1
-        o["changed_at"] = time.time()
-        for q in subscribers[oid]:
-            q.put_nowait(view(oid))
+        booking, queued_at = jobs.get()
+        confirm(booking)
+        stats["confirmed"] += 1
+        stats["max_delay_s"] = max(stats["max_delay_s"], time.time() - queued_at)
+        jobs.task_done()
 
 
-@app.on_event("startup")
-async def start():
-    asyncio.create_task(simulator())
+for _ in range(WORKERS):
+    threading.Thread(target=worker, daemon=True).start()
 
 
-@app.get("/status/{oid}")                   # variant A: client polls this every 2 s
-async def status(oid: int):
-    return view(oid)
+@app.post("/v1/bookings")                 # sync def -> runs in FastAPI threadpool
+def book_v1(booking: dict):
+    confirm(booking)                      # client waits for the confirmation
+    return {"status": "confirmed"}
 
 
-@app.get("/stream/{oid}")                   # variant B: server pushes only when status changes
-async def stream(oid: int):
-    q: asyncio.Queue = asyncio.Queue()
-    subscribers[oid].append(q)
+@app.post("/v2/bookings")
+def book_v2(booking: dict):
+    jobs.put((booking, time.time()))      # hand off, answer immediately
+    return {"status": "received"}
 
-    async def events():
-        try:
-            yield f"data: {json.dumps(view(oid))}\n\n"
-            while True:
-                try:
-                    yield f"data: {json.dumps(await asyncio.wait_for(q.get(), 5))}\n\n"
-                except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"   # heartbeat so proxies/clients keep the idle stream open
-        finally:
-            subscribers[oid].remove(q)
-    return StreamingResponse(events(), media_type="text/event-stream")
+
+@app.get("/v2/stats")
+def v2_stats():
+    return {"queue_depth": jobs.qsize(), **stats}
