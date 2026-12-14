@@ -1,22 +1,44 @@
-import random
-from locust import HttpUser, task, between
+import json, random, time
+from locust import HttpUser, task, constant
 
 
-class Student(HttpUser):
-    wait_time = between(0.5, 1.5)         # a student retries/clicks every 0.5-1.5 s at 8:00
-    ENDPOINT = "/v1/bookings"             # overridden by the V2Student subclass
+class PollUser(HttpUser):
+    """Phone that polls /status every 2 s. Staleness = time between the change and the poll that sees it."""
+    wait_time = constant(2)
+
+    def on_start(self):
+        self.oid, self.seen = random.randrange(50), -1
 
     @task
-    def book(self):
-        self.client.post(self.ENDPOINT, json={
-            "student_id": random.randint(1, 600),
-            "seat_id": random.randint(1, 200),
-        }, name=self.ENDPOINT)
+    def poll(self):
+        d = self.client.get(f"/status/{self.oid}", name="/status").json()
+        if d["version"] != self.seen:
+            if self.seen != -1:             # skip the first fetch: no change was observed yet
+                self.environment.events.request.fire(request_type="STALENESS", name="poll",
+                    response_time=(time.time() - d["changed_at"]) * 1000, response_length=0, exception=None)
+            self.seen = d["version"]
 
 
-class V1Student(Student):
-    ENDPOINT = "/v1/bookings"
+class SSEUser(HttpUser):
+    """Phone that holds /stream open for 20 s, then reconnects. Staleness = change -> event received."""
+    wait_time = constant(0.1)
 
-
-class V2Student(Student):
-    ENDPOINT = "/v2/bookings"
+    @task
+    def watch(self):
+        oid, start, first = random.randrange(50), time.time(), True
+        try:
+            with self.client.get(f"/stream/{oid}", stream=True, name="/stream (connect)", timeout=30, catch_response=True) as r:
+                for line in r.iter_lines():
+                    if time.time() - start > 20:
+                        break
+                    if line.startswith(b"data:"):
+                        d = json.loads(line[5:])
+                        if first:           # initial snapshot, not a change
+                            first = False
+                            continue
+                        self.environment.events.request.fire(request_type="STALENESS", name="sse",
+                            response_time=(time.time() - d["changed_at"]) * 1000, response_length=len(line), exception=None)
+                r.success()
+        except Exception as e:
+            self.environment.events.request.fire(request_type="SSE", name="stream error",
+                response_time=0, response_length=0, exception=e)
